@@ -77,50 +77,145 @@ function pad(value) {
 // sitting on top of it. Both come from one ImageMagick probe — see
 // `artProbeScript` — and everything below is the parsing and the maths.
 
-// What to hand the probe, or null when there is nothing worth probing.
-// Only the two schemes Spotify clients actually publish are accepted; an art
-// URL is metadata from another process, so anything else is refused rather
-// than passed to a shell.
-function artProbeTarget(artUrl) {
-  var url = String(artUrl || "").trim()
-  if (!url) return null
+// Album art is metadata published by another process, so the whole of the
+// probe treats it as hostile input: this decides what may be fetched at all,
+// and `artProbeScript` bounds what happens to the bytes that come back.
 
-  if (url.indexOf("https://") === 0) {
-    // Keep it to image hosts. Spotify serves i.scdn.co; other clients that
-    // proxy the same images still land on scdn.co.
-    if (!/^https:\/\/[a-z0-9.-]*scdn\.co\//i.test(url)) return null
-    return url
+// The only host whose images are fetched. Matched on a label boundary, so a
+// registered lookalike like "evilscdn.co" is not taken for a subdomain.
+var artHost = "scdn.co"
+
+function artHostAllowed(host) {
+  if (host === artHost) return true
+  var suffix = "." + artHost
+  return host.length > suffix.length && host.slice(-suffix.length) === suffix
+}
+
+// A raw space or control character in a URL has no legitimate meaning and
+// serves only to make one thing parse as another.
+function artUnprintable(value) {
+  for (var i = 0; i < value.length; i++) {
+    var code = value.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f) return true
   }
+  return false
+}
+
+// A decoded path is held to the same rule minus the space, because a file on
+// disk is perfectly entitled to one.
+function artControlChars(value) {
+  for (var i = 0; i < value.length; i++) {
+    var code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+// What to hand the probe, or null when there is nothing worth probing.
+function artProbeTarget(artUrl) {
+  var url = String(artUrl || "")
+  if (!url || artUnprintable(url)) return null
 
   if (url.indexOf("file://") === 0) {
+    var path
     try {
-      return decodeURIComponent(url.substring(7))
+      path = decodeURIComponent(url.substring(7))
     } catch (e) {
       return null
     }
+    // A local absolute path only. file://host/path names another machine.
+    if (path.indexOf("/") !== 0) return null
+    if (artControlChars(path)) return null
+    return path
   }
 
-  return null
+  if (url.indexOf("https://") !== 0) return null
+
+  // The authority is everything before the first path, query or fragment.
+  var authority = url.substring(8).split(/[/?#]/)[0]
+  if (!authority) return null
+  // Credentials and ports are never part of an album-art URL, and userinfo in
+  // particular is the oldest way to make a URL read as a host it is not.
+  if (authority.indexOf("@") !== -1 || authority.indexOf(":") !== -1) return null
+  if (!artHostAllowed(authority.toLowerCase())) return null
+
+  return url
 }
 
-// One shell script, run with the target as $1 so no metadata ever reaches
-// the command line as code. Prints two lines the parser below understands.
+// One shell script, run with the target as $1 so no metadata ever reaches the
+// command line as code.
+//
+// Clearing the host check is the start of the argument and not the end of it,
+// because everything after it is still attacker-shaped: the response body, its
+// size, and whatever ImageMagick decides the bytes are. So the fetch does not
+// follow redirects away from the host that was checked, the download is bounded
+// twice, the format is named here from the magic bytes rather than guessed by
+// the decoder, and the decode runs under explicit resource limits.
 function artProbeScript() {
   return [
-    'set -e',
+    'set -eu',
     'src="$1"',
-    'tmp=""',
+    '',
+    '# A cover is a few hundred kilobytes. Anything far past that is not one.',
+    'max=8000000',
+    '',
+    'tmp=$(mktemp) || exit 1',
+    'trap \'rm -f "$tmp"\' EXIT',
+    '',
     'case "$src" in',
     '  https://*)',
-    '    tmp=$(mktemp) || exit 1',
-    '    trap \'rm -f "$tmp"\' EXIT',
-    '    curl -sfL --max-time 8 -o "$tmp" -- "$src" || exit 1',
-    '    src="$tmp"',
+    '    # No redirects. The host was checked before this ran, and following a',
+    '    # redirect would move the fetch to one that was not.',
+    '    curl -sf --proto "=https" --max-redirs 0 --max-filesize "$max" \\',
+    '         --max-time 8 -o "$tmp" -- "$src" || exit 1',
+    '    ;;',
+    '  *)',
+    '    [ -f "$src" ] || exit 1',
+    '    [ "$(wc -c < "$src")" -le "$max" ] || exit 1',
+    '    cp -- "$src" "$tmp" || exit 1',
     '    ;;',
     'esac',
-    'printf "MEAN %s\\n" "$(magick "$src[0]" -resize 1x1! -depth 8 -format "%[hex:p{0,0}]" info:)"',
+    '',
+    '# --max-filesize acts only on a declared Content-Length, so the size that',
+    '# decides is the one on disk.',
+    'size=$(wc -c < "$tmp") || exit 1',
+    '[ "$size" -gt 0 ] && [ "$size" -le "$max" ] || exit 1',
+    '',
+    '# Name the format from the magic bytes instead of letting ImageMagick pick',
+    '# it. Handing unidentified bytes to a decoder that dispatches on content is',
+    '# how a cover URL turns into a delegate; these five raster formats cover',
+    '# every cover a player publishes and none of them reach one.',
+    'sig=$(od -An -v -tx1 -N16 "$tmp" | tr -d " \\n") || exit 1',
+    'case "$sig" in',
+    '  ffd8ff*) fmt=JPEG ;;',
+    '  89504e470d0a1a0a*) fmt=PNG ;;',
+    '  474946383961*|474946383761*) fmt=GIF ;;',
+    '  424d*) fmt=BMP ;;',
+    '  52494646????????57454250*) fmt=WEBP ;;',
+    '  *) exit 1 ;;',
+    'esac',
+    '',
+    '# Bounds for the decode itself, because a small file can still declare an',
+    '# enormous image. The width and height limits are the ones that refuse:',
+    '# libpng checks them while reading IHDR, so an oversized cover is rejected',
+    '# before a single pixel is allocated. The rest only bound the cost of what',
+    '# gets past them -- in particular the area limit chooses where the pixel',
+    '# cache lives rather than refusing anything, so it is no defence on its own.',
+    '# No real cover comes close to 8000px; Spotify publishes 640.',
+    'MAGICK_WIDTH_LIMIT=8KP',
+    'MAGICK_HEIGHT_LIMIT=8KP',
+    'MAGICK_AREA_LIMIT=128MP',
+    'MAGICK_MEMORY_LIMIT=256MiB',
+    'MAGICK_MAP_LIMIT=512MiB',
+    'MAGICK_TIME_LIMIT=10',
+    'MAGICK_THREAD_LIMIT=2',
+    'export MAGICK_WIDTH_LIMIT MAGICK_HEIGHT_LIMIT MAGICK_AREA_LIMIT \\',
+    '       MAGICK_MEMORY_LIMIT MAGICK_MAP_LIMIT MAGICK_TIME_LIMIT MAGICK_THREAD_LIMIT',
+    '',
+    'mean=$(magick "$fmt:$tmp[0]" -resize 1x1! -depth 8 -format "%[hex:p{0,0}]" info:) || exit 1',
+    'printf "MEAN %s\\n" "$mean"',
     'echo HIST',
-    'magick "$src[0]" -resize 80x80 -depth 8 -colors 8 -format "%c" histogram:info:'
+    'magick "$fmt:$tmp[0]" -resize 80x80 -depth 8 -colors 8 -format "%c" histogram:info:'
   ].join('\n')
 }
 
@@ -310,6 +405,7 @@ if (typeof module !== "undefined") {
     barLabel: barLabel,
     tooltipText: tooltipText,
     formatTime: formatTime,
+    artHostAllowed: artHostAllowed,
     artProbeTarget: artProbeTarget,
     artProbeScript: artProbeScript,
     parseArtProbe: parseArtProbe,

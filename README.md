@@ -76,10 +76,21 @@ towards the foreground rather than simply lightening is what makes this work on
 a light theme too, where the foreground is the dark one.
 
 Qt can draw an image but cannot say what colour it is, so the measuring is one
-`curl | magick` probe per cover, debounced by 250 ms so skipping through a queue
-does not spawn a subprocess per track. Art URLs arrive as metadata from another
-process, so only `https://…scdn.co/…` and `file://` are ever probed, and the URL
-reaches the shell as an argument rather than as part of a command string.
+`curl` and `magick` probe per cover, debounced by 250 ms so skipping through a
+queue does not spawn a subprocess per track.
+
+An art URL is metadata published by another process, so the probe treats it as
+hostile from end to end. Only `https://` on `scdn.co` — matched on a label
+boundary, so `evilscdn.co` is not a subdomain of it — and local `file://` paths
+are probed at all, and the target reaches the script as an argument rather than
+as part of a command string. Clearing that check is the start of the argument
+rather than the end of it, because the response is still attacker-shaped: the
+fetch does not follow redirects away from the host that was just checked, the
+download is bounded by both the declared length and the bytes that actually
+land, the format is decided from the magic bytes rather than by letting
+ImageMagick dispatch on content, and the dimensions are capped while the header
+is read, before any pixels are allocated — a 410KB PNG can declare 12000x12000
+and ask for 430MB of them.
 
 `artIntensity` is a starting point rather than a fixed opacity: bright covers are
 still covered more heavily than dark ones from wherever it is set. Turn
@@ -142,6 +153,7 @@ omarchy plugin remove mich.spotmarchy
 
 ```bash
 node test/model-test.js     # player matching, label, probe parsing, colour maths
+sh test/probe-test.sh       # the probe against real covers and real bad input
 omarchy plugin validate .   # manifest against the shell's schema
 ```
 

@@ -63,15 +63,40 @@ const M = require("../Model.js")
 {
   const art = "https://i.scdn.co/image/ab67616d0000b273d1ec82bc061a90006584aa9b"
   assert.strictEqual(M.artProbeTarget(art), art)
+  assert.strictEqual(M.artProbeTarget("https://scdn.co/image/abc"), "https://scdn.co/image/abc")
   assert.strictEqual(M.artProbeTarget("https://open.scdn.co/image/abc"), "https://open.scdn.co/image/abc")
+  // Case in the host is not a bypass and not a rejection.
+  assert.ok(M.artProbeTarget("https://I.SCDN.CO/image/abc"))
+  assert.strictEqual(M.artProbeTarget("file:///home/mich/cover.png"), "/home/mich/cover.png")
+  // A file on disk may legitimately have a space in its name.
   assert.strictEqual(M.artProbeTarget("file:///home/mich/My%20Art.png"), "/home/mich/My Art.png")
 
-  // Art URLs are metadata from another process. Anything that is not one of
-  // the two schemes Spotify clients publish is refused rather than probed.
+  // The host is matched on a label boundary. An earlier version used a bare
+  // prefix pattern, which let anyone who registered "evilscdn.co" point the
+  // probe at their own server.
+  assert.ok(M.artHostAllowed("scdn.co"))
+  assert.ok(M.artHostAllowed("i.scdn.co"))
+  assert.ok(!M.artHostAllowed("evilscdn.co"))
+  assert.ok(!M.artHostAllowed("scdn.co.evil.test"))
+  assert.ok(!M.artHostAllowed(".scdn.co"))
+
+  // Art URLs are metadata from another process, so everything that is not
+  // plainly one of the two shapes a player publishes is refused, not probed.
   const refused = [
-    "https://evil.example.com/x.png",       // not an album host
-    "https://i.scdn.co.evil.test/x.png",    // suffix, not the host
-    "http://i.scdn.co/image/x",             // plaintext
+    "https://evilscdn.co/image/x",            // lookalike, no label boundary
+    "https://myscdn.co/image/x",              // same
+    "https://i.scdn.co.attacker.test/x",      // the real host as a prefix
+    "https://i.scdn.co@evil.test/x",          // userinfo, not a host
+    "https://i.scdn.co:8443/x",               // a port is never part of one
+    "https://evil.test/#https://i.scdn.co/",  // the allowed host in a fragment
+    "https://evil.test/?u=https://i.scdn.co", // and in a query
+    "http://i.scdn.co/image/x",               // plaintext
+    "HTTPS://i.scdn.co/image/x",              // scheme must be exact
+    "https:///image/x",                       // no host at all
+    "file://remote/share/art.png",            // names another machine
+    "file://../../etc/passwd",                // not an absolute local path
+    "https://i.scdn.co/image/a b",            // a raw space in a URL
+    "file:///home/mich/a%00b.png",            // a control character in a path
     "$(rm -rf ~)",
     "; rm -rf ~",
     "`id`",
@@ -81,11 +106,42 @@ const M = require("../Model.js")
   refused.forEach(function (value) {
     assert.strictEqual(M.artProbeTarget(value), null, JSON.stringify(value))
   })
+}
 
-  // And the script takes its target as an argument, never spliced into itself.
+// ------------------------------------------- and what the script does with it
+{
   const script = M.artProbeScript()
+
+  // The target arrives as an argument, never spliced into the script.
   assert.ok(script.indexOf('"$1"') !== -1)
-  assert.ok(script.indexOf("curl") !== -1 && script.indexOf("magick") !== -1)
+
+  // Clearing the host check is worth nothing if the fetch then follows a
+  // redirect somewhere else, so it does not follow one.
+  assert.ok(!/curl[^\n]*\s-[A-Za-z]*L/.test(script), "curl must not follow redirects")
+  assert.ok(script.indexOf("--max-redirs 0") !== -1)
+  assert.ok(script.indexOf('--proto "=https"') !== -1)
+
+  // The download is bounded by what the server declares and again by what
+  // actually landed, because the first bound needs a Content-Length.
+  assert.ok(script.indexOf("--max-filesize") !== -1)
+  assert.ok(/wc -c < "\$tmp"/.test(script))
+
+  // The format is decided from the magic bytes here, so ImageMagick is never
+  // the thing choosing a decoder for attacker-supplied content.
+  assert.ok(script.indexOf("ffd8ff") !== -1)
+  assert.ok(script.indexOf("89504e470d0a1a0a") !== -1)
+  assert.ok(/magick "\$fmt:\$tmp\[0\]"/.test(script))
+
+  // And the decode is bounded, since a tiny file can declare a huge image.
+  // The width and height caps are the ones that refuse — the area limit only
+  // decides where the pixel cache lives, so it is not a defence by itself.
+  // test/probe-test.sh is what shows this actually holding.
+  assert.ok(script.indexOf("MAGICK_WIDTH_LIMIT=8KP") !== -1)
+  assert.ok(script.indexOf("MAGICK_HEIGHT_LIMIT=8KP") !== -1)
+  ;["MAGICK_AREA_LIMIT", "MAGICK_MEMORY_LIMIT", "MAGICK_MAP_LIMIT",
+    "MAGICK_TIME_LIMIT", "MAGICK_THREAD_LIMIT"].forEach(function (limit) {
+    assert.ok(script.indexOf(limit + "=") !== -1, limit)
+  })
 }
 
 // --------------------------------------------------------- reading the artwork
