@@ -269,7 +269,11 @@ Panel {
   onLyricsWantedChanged: if (lyricsWanted) lyricsDelay.restart()
 
   function fetchLyrics(force) {
-    if (!lyricsWanted) return
+    // `force` is the IPC's way in, and it is worth having while the panel is
+    // shut — otherwise there is no way to ask again past the cache without
+    // opening the panel first, which is the thing being debugged.
+    if (!lyricsWanted && !force) return
+    if (!showLyrics || lyricsKey === "") return
 
     var query = root.lyricsQuery
     if (!query) {
