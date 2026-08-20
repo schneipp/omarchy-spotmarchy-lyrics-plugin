@@ -16,7 +16,7 @@ it.
 ## Install
 
 ```sh
-omarchy plugin add https://github.com/schneipp/omarchy-spotmarchy-lyrics.git --enable
+omarchy plugin add https://github.com/schneipp/omarchy-spotmarchy-lyrics-plugin.git --enable
 ```
 
 Nothing else is required to play music. Spotify is reached over MPRIS
