@@ -116,10 +116,20 @@ Panel {
   // one, which is what stops a stale answer from repainting a new track.
   property string artProbed: ""
   property string artProbeError: ""
+  // The normalised copy the probe wrote. Everything the panel displays comes
+  // from here and never from `artUrl`: a QML Image handed a raw art URL would
+  // repeat none of the probe's checks, and Qt would fetch any origin, follow
+  // redirects, and decode whatever its image plugins handle -- SVG and PDF
+  // included -- inside the shell process.
+  property string artFile: ""
+  readonly property string artSourceUrl: Model.fileUrl(artFile)
 
-  readonly property bool artWanted: artBackground || accentChoice === "Album art"
+  // Once the displayed cover comes from the probe, there is no configuration
+  // in which it is skippable -- turning the backdrop off still leaves the
+  // panel's own thumbnail to produce.
+  readonly property bool artWanted: true
   // Only true once a cover has actually been measured and drawn.
-  readonly property bool backdropActive: artBackground && artProbed !== "" && artProbed === artUrl
+  readonly property bool backdropActive: artBackground && artFile !== "" && artProbed === artUrl
   readonly property real scrimStrength: Model.scrimAlpha(artLuma, artIntensity)
   readonly property real artBrightness: Model.artBrightness(artLuma)
 
@@ -157,6 +167,7 @@ Panel {
   }
 
   function forgetArt() {
+    root.artFile = ""
     root.artDominant = ""
     root.artMean = ""
     root.artLuma = 0
@@ -175,6 +186,7 @@ Panel {
     }
 
     root.artProbeError = ""
+    root.artFile = probe.file
     root.artDominant = probe.dominant
     root.artMean = probe.mean
     root.artLuma = probe.luma
@@ -286,7 +298,7 @@ Panel {
       leftClick: root.leftClick,
       artDominant: root.artDominant,
       artLuma: root.artLuma,
-      revision: 4
+      revision: 5
     })
   }
 
@@ -600,7 +612,7 @@ Panel {
         id: artSource
         anchors.fill: parent
         anchors.margins: -backdrop.bleed
-        source: root.artBackground ? root.artUrl : ""
+        source: root.artBackground ? root.artSourceUrl : ""
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
         cache: true
@@ -699,13 +711,13 @@ Panel {
             fillMode: Image.PreserveAspectCrop
             asynchronous: true
             cache: true
-            source: root.artUrl
+            source: root.artSourceUrl
             visible: status === Image.Ready
           }
 
           Text {
             anchors.centerIn: parent
-            visible: !root.artUrl
+            visible: root.artSourceUrl === ""
             text: ""
             color: root.accentColor
             font.family: root.fontFamily
@@ -915,6 +927,7 @@ Panel {
     function artDebug(): string {
       return JSON.stringify({
         wanted: root.artWanted,
+        file: root.artFile,
         url: root.artUrl,
         target: Model.artProbeTarget(root.artUrl),
         probed: root.artProbed,

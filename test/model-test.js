@@ -132,6 +132,13 @@ const M = require("../Model.js")
   assert.ok(script.indexOf("89504e470d0a1a0a") !== -1)
   assert.ok(/magick "\$fmt:\$tmp\[0\]"/.test(script))
 
+  // The cover the panel displays is written here from bytes that passed every
+  // check above, capped at a size no cover needs, which bounds Qt's decode of
+  // it as well.
+  assert.ok(/-resize "640x640>"/.test(script))
+  assert.ok(script.indexOf('printf "ART %s') !== -1)
+  assert.ok(script.indexOf("XDG_CACHE_HOME") !== -1)
+
   // And the decode is bounded, since a tiny file can declare a huge image.
   // The width and height caps are the ones that refuse — the area limit only
   // decides where the pixel cache lives, so it is not a defence by itself.
@@ -142,6 +149,65 @@ const M = require("../Model.js")
     "MAGICK_TIME_LIMIT", "MAGICK_THREAD_LIMIT"].forEach(function (limit) {
     assert.ok(script.indexOf(limit + "=") !== -1, limit)
   })
+}
+
+// ------------------------------------- nothing else may load the art URL
+{
+  // The reported defect: the probe was hardened while the two QML Image
+  // elements still took the raw MPRIS URL, so the displayed cover skipped
+  // every check the probe made. Qt would have fetched any origin, followed
+  // redirects, and decoded whatever its image plugins handle -- an Omarchy
+  // install ships the SVG and PDF ones -- inside the shell process.
+  //
+  // Everything shown now comes from the file the probe wrote, so this asserts
+  // the property directly against the QML rather than trusting it to stay so.
+  const fs = require("fs")
+  const panel = fs.readFileSync(require("path").join(__dirname, "..", "Panel.qml"), "utf8")
+
+  const loaders = panel
+    .split("\n")
+    .map(function (line, index) { return { line: line.trim(), number: index + 1 } })
+    .filter(function (entry) { return /^source\s*:/.test(entry.line) })
+
+  assert.ok(loaders.length >= 2, "expected the panel to have image sources to check")
+
+  // No source of any kind may name the raw URL. This is the invariant that
+  // was broken; `source: artSource` naming a sibling item is fine, an art URL
+  // is not.
+  loaders.forEach(function (entry) {
+    assert.ok(
+      !/\bartUrl\b/.test(entry.line),
+      "Panel.qml:" + entry.number + " loads the raw art URL: " + entry.line,
+    )
+  })
+
+  // And the covers that are displayed come from the probed file, both of them:
+  // the panel's thumbnail and the blurred backdrop.
+  const probed = loaders.filter(function (entry) { return /artSourceUrl/.test(entry.line) })
+  assert.strictEqual(probed.length, 2, "expected exactly two loads of the probed cover")
+}
+
+// ------------------------------------------------------ the file it hands over
+{
+  const probe = M.parseArtProbe([
+    "MEAN 102030",
+    "ART /home/mich/.cache/spotmarchy/covers/abc123.png",
+    "HIST",
+    "          2581: (16,32,48) #102030 srgb(16,32,48)"
+  ].join("\n"))
+  assert.strictEqual(probe.file, "/home/mich/.cache/spotmarchy/covers/abc123.png")
+
+  // Output without an ART line still parses; there is simply nothing to show.
+  const colourOnly = M.parseArtProbe("MEAN 102030\nHIST\n  10: (16,32,48) #102030 srgb(16,32,48)")
+  assert.strictEqual(colourOnly.file, "")
+
+  // A path becomes a URL with every segment encoded, so a space or a "#" in it
+  // cannot end the path early.
+  assert.strictEqual(M.fileUrl("/home/mich/cover.png"), "file:///home/mich/cover.png")
+  assert.strictEqual(M.fileUrl("/home/my art/a b.png"), "file:///home/my%20art/a%20b.png")
+  assert.strictEqual(M.fileUrl("/home/a#b/c.png"), "file:///home/a%23b/c.png")
+  assert.strictEqual(M.fileUrl(""), "")
+  assert.strictEqual(M.fileUrl(null), "")
 }
 
 // --------------------------------------------------------- reading the artwork

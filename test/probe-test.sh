@@ -82,6 +82,31 @@ expect_refused "$work/bomb.png" "a 12000x12000 decompression bomb"
 
 expect_refused "$work/does-not-exist.png" "a path that is not there"
 
+# The cover the panel is allowed to display: written here, not fetched by Qt,
+# and capped so that decoding it is bounded too.
+oversized="$work/oversized.png"
+magick -size 3000x2000 gradient:'#204080-#c0f0ff' "$oversized"
+art=$(sh -c "$script" sh "$oversized" | sed -n 's/^ART //p')
+if [ -z "$art" ] || [ ! -f "$art" ]; then
+  echo "FAIL     the probe did not write a cover for the panel to show"
+  failures=$((failures + 1))
+else
+  kind=$(od -An -v -tx1 -N8 "$art" | tr -d " \n")
+  case "$kind" in
+    89504e470d0a1a0a*) echo "ok       the written cover is a PNG" ;;
+    *) echo "FAIL     the written cover is not a PNG"; failures=$((failures + 1)) ;;
+  esac
+
+  edge=$(magick identify -format '%w %h' "$art")
+  set -- $edge
+  if [ "$1" -le 640 ] && [ "$2" -le 640 ]; then
+    echo "ok       3000x2000 was capped to ${1}x${2}"
+  else
+    echo "FAIL     the written cover is ${1}x${2}, past the 640 cap"
+    failures=$((failures + 1))
+  fi
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures probe test(s) failed"
   exit 1

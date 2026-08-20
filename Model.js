@@ -213,7 +213,35 @@ function artProbeScript() {
     '       MAGICK_MEMORY_LIMIT MAGICK_MAP_LIMIT MAGICK_TIME_LIMIT MAGICK_THREAD_LIMIT',
     '',
     'mean=$(magick "$fmt:$tmp[0]" -resize 1x1! -depth 8 -format "%[hex:p{0,0}]" info:) || exit 1',
+    '',
+    '# The panel shows the cover as well as measuring it, and a QML Image given',
+    '# a raw art URL would repeat none of the checks above: Qt would fetch any',
+    '# origin, follow redirects, and decode whatever format its plugins handle',
+    '# -- SVG and PDF among them -- inside the shell process. So the cover it',
+    '# displays is this one: re-encoded here from bytes that passed every check,',
+    '# and capped at a size no cover needs, which bounds the decode too.',
+    'dir="${XDG_CACHE_HOME:-$HOME/.cache}/spotmarchy/covers"',
+    'mkdir -p "$dir" || exit 1',
+    'chmod 700 "$dir" 2>/dev/null || :',
+    '',
+    '# Named for the source so a track change is a new path, which is what lets',
+    '# the panel cross-fade rather than reload the same file in place.',
+    'stamp=$(printf %s "$src" | sha256sum | cut -c1-32) || exit 1',
+    'art="$dir/$stamp.png"',
+    '',
+    'if [ ! -f "$art" ]; then',
+    '  magick "$fmt:$tmp[0]" -resize "640x640>" -strip "PNG:$art.new" || exit 1',
+    '  mv -f "$art.new" "$art" || exit 1',
+    'fi',
+    '',
+    '# Keep the last handful. Every name here is hex, so the listing is safe to',
+    '# read line by line.',
+    'ls -1t "$dir"/*.png 2>/dev/null | tail -n +9 | while IFS= read -r stale; do',
+    '  rm -f -- "$stale"',
+    'done',
+    '',
     'printf "MEAN %s\\n" "$mean"',
+    'printf "ART %s\\n" "$art"',
     'echo HIST',
     'magick "$fmt:$tmp[0]" -resize 80x80 -depth 8 -colors 8 -format "%c" histogram:info:'
   ].join('\n')
@@ -223,6 +251,7 @@ function artProbeScript() {
 function parseArtProbe(text) {
   var lines = String(text || "").split("\n")
   var mean = null
+  var file = ""
   var swatches = []
 
   for (var i = 0; i < lines.length; i++) {
@@ -231,6 +260,14 @@ function parseArtProbe(text) {
     var meanMatch = /^MEAN\s+([0-9A-Fa-f]{6})/.exec(line)
     if (meanMatch) {
       mean = "#" + meanMatch[1].toLowerCase()
+      continue
+    }
+
+    // The normalised copy the panel is allowed to display. Only ever a path
+    // the script just wrote, under the cache directory it just made.
+    var artMatch = /^ART\s+(\S.*)$/.exec(line)
+    if (artMatch) {
+      file = artMatch[1]
       continue
     }
 
@@ -246,7 +283,15 @@ function parseArtProbe(text) {
   if (!mean) mean = dominant
   if (!dominant) dominant = mean
 
-  return { mean: mean, dominant: dominant, luma: luminance(mean) }
+  return { mean: mean, dominant: dominant, luma: luminance(mean), file: file }
+}
+
+// A path turned into a URL a QML Image will accept, with every segment encoded
+// so a space or a "#" in it cannot end the path early.
+function fileUrl(path) {
+  var value = String(path || "")
+  if (!value) return ""
+  return "file://" + value.split("/").map(encodeURIComponent).join("/")
 }
 
 // The colour a person would name if asked what colour the cover is: usually
@@ -409,6 +454,7 @@ if (typeof module !== "undefined") {
     artProbeTarget: artProbeTarget,
     artProbeScript: artProbeScript,
     parseArtProbe: parseArtProbe,
+    fileUrl: fileUrl,
     pickDominant: pickDominant,
     scrimAlpha: scrimAlpha,
     artBrightness: artBrightness,

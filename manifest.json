@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "mich.spotmarchy",
   "name": "Spotmarchy",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "mich",
   "license": "MIT",
   "description": "Spotify in the Omarchy bar: now playing, transport, and a panel on a backdrop made from the album cover.",

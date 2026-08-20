@@ -20,9 +20,9 @@ Nothing else is required to play music. Spotify is reached over MPRIS
 no `playerctl` polling and nothing to configure. The headless clients,
 `spotifyd` and `spotify-player`, are matched too.
 
-The cover backdrop wants `magick` (the `imagemagick` package) and `curl`.
-Without them the panel simply keeps its plain theme background — see below for
-why it needs them at all.
+Cover art wants `magick` (the `imagemagick` package) and `curl`. Without them
+the panel keeps its plain theme background and shows no cover at all — the
+plugin never loads artwork itself, for reasons in the section below.
 
 ## Usage
 
@@ -79,8 +79,9 @@ Qt can draw an image but cannot say what colour it is, so the measuring is one
 `curl` and `magick` probe per cover, debounced by 250 ms so skipping through a
 queue does not spawn a subprocess per track.
 
-An art URL is metadata published by another process, so the probe treats it as
-hostile from end to end. Only `https://` on `scdn.co` — matched on a label
+An art URL is metadata published by another process — any process on the
+session bus can publish one — so it is treated as hostile from end to end, and
+the probe is the only thing that ever acts on it. Only `https://` on `scdn.co` — matched on a label
 boundary, so `evilscdn.co` is not a subdomain of it — and local `file://` paths
 are probed at all, and the target reaches the script as an argument rather than
 as part of a command string. Clearing that check is the start of the argument
@@ -91,6 +92,19 @@ land, the format is decided from the magic bytes rather than by letting
 ImageMagick dispatch on content, and the dimensions are capped while the header
 is read, before any pixels are allocated — a 410KB PNG can declare 12000x12000
 and ask for 430MB of them.
+
+The cover on screen comes from that same gate. The probe re-encodes what it
+measured into `$XDG_CACHE_HOME/spotmarchy/covers`, capped at 640px, and the
+panel loads only that file — never the art URL. Handing a URL straight to a QML
+`Image` would repeat none of the checks above: Qt fetches any origin, follows
+redirects, and decodes whatever its image plugins handle, which on an Omarchy
+install includes SVG and PDF, all inside the shell process that also draws your
+bar and notifications. So nothing in the panel is allowed to see the URL, and
+`node test/model-test.js` asserts that against `Panel.qml` rather than trusting
+it to stay true. The cache keeps the last eight covers.
+
+This is why ImageMagick is what stands between a cover and the panel: without
+it there is no vetted copy to show, so the panel shows none.
 
 `artIntensity` is a starting point rather than a fixed opacity: bright covers are
 still covered more heavily than dark ones from wherever it is set. Turn
