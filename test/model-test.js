@@ -162,7 +162,7 @@ const M = require("../Model.js")
   // Everything shown now comes from the file the probe wrote, so this asserts
   // the property directly against the QML rather than trusting it to stay so.
   const fs = require("fs")
-  const panel = fs.readFileSync(require("path").join(__dirname, "..", "Panel.qml"), "utf8")
+  const panel = fs.readFileSync(require("path").join(__dirname, "..", "BarWidget.qml"), "utf8")
 
   const loaders = panel
     .split("\n")
@@ -177,7 +177,7 @@ const M = require("../Model.js")
   loaders.forEach(function (entry) {
     assert.ok(
       !/\bartUrl\b/.test(entry.line),
-      "Panel.qml:" + entry.number + " loads the raw art URL: " + entry.line,
+      "BarWidget.qml:" + entry.number + " loads the raw art URL: " + entry.line,
     )
   })
 

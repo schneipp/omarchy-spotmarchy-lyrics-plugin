@@ -6,12 +6,13 @@ import Quickshell.Services.Mpris
 import qs.Ui
 import qs.Commons
 import "Model.js" as Model
+import "Lyrics.js" as Lyrics
 
 Panel {
   id: root
 
-  moduleName: "mich.spotmarchy"
-  ipcTarget: "mich.spotmarchy"
+  moduleName: "rams.spotmarchy"
+  ipcTarget: "rams.spotmarchy"
   // The base only wires open/close/toggle; this widget adds transport calls
   // on the same target, so it owns the whole handler.
   manageIpc: false
@@ -29,6 +30,12 @@ Panel {
   readonly property string accentChoice: String(setting("accent", "Spotify green"))
   readonly property bool artBackground: setting("artBackground", true) !== false
   readonly property int artIntensity: Math.round(Math.max(0, Math.min(100, Number(setting("artIntensity", 55)))))
+  readonly property bool showLyrics: setting("showLyrics", true) !== false
+  readonly property int lyricsLines: Math.round(Math.max(3, Math.min(13, Number(setting("lyricsLines", 6)))))
+  // Seconds, positive = show each line earlier. MPRIS position is accurate to
+  // the poll, but an LRC file can still sit consistently early or late.
+  readonly property real lyricsOffset: Math.max(-3, Math.min(3, Number(setting("lyricsOffset", 0)) / 1000))
+  readonly property bool lyricsPrefetch: setting("lyricsPrefetch", false) === true
 
   // ------------------------------------------------------------------- theme
   readonly property color spotifyGreen: "#1DB954"
@@ -58,6 +65,10 @@ Panel {
                    from.b + (to.b - from.b) * amount,
                    from.a)
   }
+  // One lyric line of vertical room: the small type plus the breathing
+  // space around it. Sets how tall the lyric view is and where its
+  // centre line sits, so both follow the theme's font scale.
+  readonly property int lyricLineUnit: Math.round(Style.font.bodySmall * 1.55) + Style.space(7)
   readonly property bool vertical: bar ? bar.vertical : false
   readonly property int barSize: bar ? bar.barSize : Style.bar.sizeHorizontal
 
@@ -218,6 +229,119 @@ Panel {
   }
 
 
+  // ----------------------------------------------------------------- lyrics
+  //
+  // The player has the clock and LRCLIB has the words; everything here is the
+  // join between them. A track change makes a query, the query makes one
+  // subprocess, and the reply becomes a list of stamped lines that the panel
+  // indexes into on every position tick. Nothing about this touches the bar
+  // entry — lyrics live in the panel, so by default nothing is fetched until
+  // the panel is opened.
+  property var lyricLines: []
+  property string lyricsKind: "none"
+  // idle | searching | ready | failed
+  property string lyricsState: "idle"
+  // The query key the lines above answer, which is what stops a reply that
+  // lands after the track already changed from scrolling under the new one.
+  property string lyricsFor: ""
+  property string lyricsSource: ""
+  property string lyricsError: ""
+
+  readonly property var lyricsQuery: live ? Lyrics.queryFor(trackTitle, trackArtist, trackAlbum, trackLength) : null
+  readonly property string lyricsKey: Lyrics.queryKey(lyricsQuery)
+  readonly property bool lyricsWanted: showLyrics && lyricsKey !== "" && (opened || lyricsPrefetch)
+  readonly property bool lyricsCurrent: lyricsFor !== "" && lyricsFor === lyricsKey
+  readonly property bool lyricsSynced: lyricsCurrent && lyricsKind === "synced"
+
+  // The one line the song is on. Recomputed from `trackPosition`, so it moves
+  // whenever the position timer below re-reads MPRIS.
+  readonly property int activeLyric: lyricsSynced
+    ? Lyrics.activeIndex(lyricLines, trackPosition + lyricsOffset)
+    : -1
+  readonly property real lyricsGap: lyricsSynced
+    ? Lyrics.timeToNext(lyricLines, activeLyric, trackPosition + lyricsOffset)
+    : -1
+
+  onLyricsKeyChanged: {
+    if (root.lyricsKey === "" || root.lyricsKey !== root.lyricsFor) root.forgetLyrics()
+    lyricsDelay.restart()
+  }
+  onLyricsWantedChanged: if (lyricsWanted) lyricsDelay.restart()
+
+  function fetchLyrics(force) {
+    if (!lyricsWanted) return
+
+    var query = root.lyricsQuery
+    if (!query) {
+      root.forgetLyrics()
+      return
+    }
+    if (!force && root.lyricsFor === root.lyricsKey) return
+    if (!force && lyricsFetch.running && lyricsFetch.pending === root.lyricsKey) return
+
+    // A skipped-through queue can outrun the fetch; the last query wins.
+    if (lyricsFetch.running) lyricsFetch.running = false
+
+    root.lyricsState = "searching"
+    root.lyricsError = ""
+    lyricsFetch.pending = root.lyricsKey
+    lyricsFetch.wantedDuration = root.trackLength
+    lyricsFetch.command = ["/bin/sh", "-c", Lyrics.fetchScript(), "sh",
+                           query.track, query.artist, query.album, query.duration, query.alt]
+    lyricsFetch.running = true
+  }
+
+  function forgetLyrics() {
+    root.lyricLines = []
+    root.lyricsKind = "none"
+    root.lyricsFor = ""
+    root.lyricsSource = ""
+    root.lyricsState = "idle"
+  }
+
+  function applyLyrics(key, duration, text) {
+    // A reply that finished after the track already moved on describes the
+    // wrong song, so drop it and let the newer one land.
+    if (key !== root.lyricsKey) return
+
+    var parsed = Lyrics.parseResponse(text, duration)
+    root.lyricLines = parsed.lines
+    root.lyricsKind = parsed.kind
+    root.lyricsFor = key
+    root.lyricsState = "ready"
+    root.lyricsSource = parsed.record
+      ? (parsed.record.artist ? parsed.record.artist + " — " + parsed.record.name : parsed.record.name)
+      : ""
+  }
+
+  // Track changes arrive in bursts while skipping, and the length often lands
+  // a beat after the title; only the settled query is worth a request.
+  Timer {
+    id: lyricsDelay
+    interval: 400
+    onTriggered: root.fetchLyrics(false)
+  }
+
+  Process {
+    id: lyricsFetch
+    property string pending: ""
+    property real wantedDuration: 0
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyLyrics(lyricsFetch.pending, lyricsFetch.wantedDuration, text)
+    }
+
+    onExited: function(exitCode) {
+      // The collector fires on failure too, with nothing in it, so the state
+      // only changes here when the script itself could not run.
+      if (exitCode === 0 || lyricsFetch.pending !== root.lyricsKey) return
+      root.lyricsError = "fetch exited " + exitCode
+      root.lyricsState = "failed"
+    }
+  }
+
+
   // ----------------------------------------------------------------- actions
   function playPause() {
     if (!live) {
@@ -295,10 +419,13 @@ Panel {
       length: root.trackLength,
       shuffle: root.shuffleOn,
       loop: root.loopName,
+      lyrics: root.lyricsCurrent ? root.lyricsKind : root.lyricsState,
+      lyricLine: root.activeLyric >= 0 && root.activeLyric < root.lyricLines.length
+        ? root.lyricLines[root.activeLyric].text : "",
       leftClick: root.leftClick,
       artDominant: root.artDominant,
       artLuma: root.artLuma,
-      revision: 5
+      revision: 6
     })
   }
 
@@ -569,7 +696,9 @@ Panel {
   // re-read while there is a progress display that would otherwise go stale.
   Timer {
     running: root.playing && (root.opened || progressLine.visible)
-    interval: root.opened ? 500 : 1000
+    // Lyrics land on the beat or they land wrong, so following them costs a
+    // faster re-read than a progress bar ever needs.
+    interval: root.opened ? (root.lyricsSynced ? 200 : 500) : 1000
     repeat: true
     onTriggered: if (root.player) root.player.positionChanged()
   }
@@ -893,6 +1022,153 @@ Panel {
         }
       }
 
+      PanelSeparator {
+        foreground: root.foreground
+        visible: lyricsBlock.visible
+      }
+
+      // The lyrics, following the song. One line is lit at a time and the
+      // list keeps it centred, so the panel reads like a teleprompter rather
+      // than a page. Clicking a line seeks to it — the stamps are already
+      // there, so they may as well be a way to move around the track.
+      Column {
+        id: lyricsBlock
+        width: parent.width
+        spacing: Style.space(4)
+        visible: root.showLyrics && root.live
+
+        Item {
+          width: parent.width
+          height: lyricsHeader.implicitHeight
+
+          PanelSectionHeader {
+            id: lyricsHeader
+            anchors.left: parent.left
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            text: "LYRICS"
+          }
+
+          Text {
+            anchors.right: parent.right
+            anchors.baseline: lyricsHeader.baseline
+            text: root.lyricsCurrent && root.lyricsKind === "plain" ? "unsynced" : ""
+            color: root.dimmer
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            visible: text !== ""
+          }
+        }
+
+        Item {
+          width: parent.width
+          height: root.lyricLineUnit * root.lyricsLines
+
+          // Everything that is not a scrolling lyric: searching, missing,
+          // instrumental, or a fetch that could not run at all.
+          Text {
+            anchors.centerIn: parent
+            width: parent.width
+            visible: !lyricsView.visible
+            text: Lyrics.statusText(root.lyricsCurrent ? "ready"
+              : root.lyricsState === "idle" && root.lyricsKey !== "" ? "searching"
+              : root.lyricsState, root.lyricsKind)
+            color: root.dimmer
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            elide: Text.ElideRight
+          }
+
+          ListView {
+            id: lyricsView
+            anchors.fill: parent
+            clip: true
+            visible: root.lyricsCurrent && root.lyricLines.length > 0
+            model: root.lyricLines
+
+            // Synced lyrics are driven by the clock and follow it strictly;
+            // unsynced ones are a page, so they are left to be scrolled.
+            interactive: !root.lyricsSynced
+            currentIndex: root.lyricsSynced ? Math.max(0, root.activeLyric) : 0
+            highlightRangeMode: root.lyricsSynced ? ListView.StrictlyEnforceRange : ListView.NoHighlightRange
+            // Begin and end together pin the current line's top at this
+            // offset, which puts a single-line lyric on the centre line.
+            preferredHighlightBegin: Math.round((height - root.lyricLineUnit) / 2)
+            preferredHighlightEnd: preferredHighlightBegin
+            highlightMoveDuration: 340
+            highlightMoveVelocity: -1
+            boundsBehavior: Flickable.StopAtBounds
+            cacheBuffer: Math.round(height * 2)
+
+            // A track change replaces the model wholesale; without this the
+            // view keeps the old scroll position for a frame and the new
+            // song opens halfway down.
+            onModelChanged: positionViewAtBeginning()
+
+            delegate: Item {
+              id: lyricRow
+              width: lyricsView.width
+              height: Math.max(root.lyricLineUnit, lyricText.implicitHeight + Style.space(6))
+
+              readonly property bool current: root.lyricsSynced && index === root.activeLyric
+              readonly property bool adjacent: root.lyricsSynced && Math.abs(index - root.activeLyric) === 1
+              readonly property bool seekable: root.lyricsSynced && root.canSeek && modelData.time >= 0
+
+              // 0 on the centre line, 1 at the top and bottom of the view.
+              readonly property real fromCentre: {
+                var half = lyricsView.height / 2
+                if (half <= 0) return 0
+                var mine = y + height / 2
+                return Math.min(1, Math.abs(mine - (lyricsView.contentY + half)) / half)
+              }
+              // Full strength through the middle, then off towards both
+              // edges, so a line arrives and leaves rather than stopping at a
+              // border. Doing it per line rather than with a mask over the
+              // whole view keeps the delegates hit-testable for the seek.
+              readonly property real edgeFade: Math.max(0, 1 - Math.max(0, fromCentre - 0.40) / 0.60)
+
+              Text {
+                id: lyricText
+                width: parent.width
+                anchors.verticalCenter: parent.verticalCenter
+                // An empty stamped line is a gap in the singing, not a bug in
+                // the file; drawn as a rest so the scroll stays legible.
+                text: modelData.text === "" ? "♪" : modelData.text
+                // Lyrics are third-party text. Nothing in them is markup.
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                horizontalAlignment: Text.AlignHCenter
+                font.family: root.fontFamily
+                font.pixelSize: lyricRow.current ? Style.font.subtitle : Style.font.bodySmall
+                font.bold: lyricRow.current
+                color: lyricRow.current ? root.accentColor
+                  : lyricRow.adjacent || !root.lyricsSynced ? root.dim
+                  : root.dimmer
+                opacity: lyricRow.edgeFade * (lyricRow.current ? 1.0
+                  : lyricRow.adjacent || !root.lyricsSynced ? 0.85
+                  : 0.55)
+
+                Behavior on color {
+                  enabled: !root.bar || root.bar.foregroundAnimationEnabled
+                  ColorAnimation { duration: 220 }
+                }
+                Behavior on opacity { NumberAnimation { duration: 220 } }
+                Behavior on font.pixelSize { NumberAnimation { duration: 180 } }
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                enabled: lyricRow.seekable
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.seekTo(modelData.time - root.lyricsOffset)
+              }
+            }
+          }
+        }
+      }
+
       PanelSeparator { foreground: root.foreground }
 
       Button {
@@ -911,7 +1187,7 @@ Panel {
   }
 
   IpcHandler {
-    target: "mich.spotmarchy"
+    target: "rams.spotmarchy"
 
     function open(): void { root.open() }
     function close(): void { root.close() }
@@ -942,5 +1218,23 @@ Panel {
       })
     }
     function reprobeArt(): void { root.probeArt(true) }
+    function lyricsDebug(): string {
+      return JSON.stringify({
+        wanted: root.lyricsWanted,
+        key: root.lyricsKey,
+        query: root.lyricsQuery,
+        answering: root.lyricsFor,
+        state: root.lyricsState,
+        kind: root.lyricsKind,
+        source: root.lyricsSource,
+        lines: root.lyricLines.length,
+        active: root.activeLyric,
+        position: root.trackPosition,
+        offset: root.lyricsOffset,
+        running: lyricsFetch.running,
+        error: root.lyricsError
+      })
+    }
+    function refetchLyrics(): void { root.fetchLyrics(true) }
   }
 }

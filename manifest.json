@@ -1,25 +1,26 @@
 {
   "schemaVersion": 1,
-  "id": "mich.spotmarchy",
-  "name": "Spotmarchy",
-  "version": "1.0.2",
-  "author": "mich",
+  "id": "rams.spotmarchy",
+  "name": "Spotmarchy Lyrics",
+  "version": "1.1.0",
+  "author": "rams (fork of mich)",
   "license": "MIT",
-  "description": "Spotify in the Omarchy bar: now playing, transport, and a panel on a backdrop made from the album cover.",
+  "description": "Spotify in the Omarchy bar: now playing, transport, time-synced lyrics, and a panel on a backdrop made from the album cover.",
   "kinds": [
     "bar-widget"
   ],
   "entryPoints": {
-    "barWidget": "Panel.qml"
+    "barWidget": "BarWidget.qml"
   },
   "barWidget": {
     "displayName": "Spotify",
-    "description": "Now playing from Spotify, with a panel for seek, transport, shuffle, repeat, and volume over the current album cover.",
+    "description": "Now playing from Spotify, with a panel for lyrics that follow the song, seek, transport, shuffle, repeat, and volume over the current album cover.",
     "category": "Media",
     "aliases": [
       "spotify",
       "music",
       "now-playing",
+      "lyrics",
       "spotmarchy"
     ],
     "allowMultiple": false,
@@ -33,7 +34,11 @@
       "accent": "Spotify green",
       "leftClick": "Open panel",
       "artBackground": true,
-      "artIntensity": 55
+      "artIntensity": 55,
+      "showLyrics": true,
+      "lyricsLines": 6,
+      "lyricsOffset": 0,
+      "lyricsPrefetch": false
     },
     "schema": [
       {
@@ -88,6 +93,40 @@
         "defaultValue": "Previous/next track"
       },
       {
+        "key": "showLyrics",
+        "type": "boolean",
+        "label": "Show lyrics in the panel",
+        "defaultValue": true,
+        "description": "Time-synced lyrics from LRCLIB, scrolling with the song. Needs curl and an internet connection; answers are cached on disk."
+      },
+      {
+        "key": "lyricsLines",
+        "type": "integer",
+        "label": "Lyric lines visible",
+        "min": 3,
+        "max": 13,
+        "step": 1,
+        "defaultValue": 6,
+        "description": "How tall the lyric view is. The current line stays centred."
+      },
+      {
+        "key": "lyricsOffset",
+        "type": "integer",
+        "label": "Lyric timing offset (ms)",
+        "min": -3000,
+        "max": 3000,
+        "step": 100,
+        "defaultValue": 0,
+        "description": "Positive shows each line earlier. Only needed when a particular LRC file runs consistently ahead of or behind the song."
+      },
+      {
+        "key": "lyricsPrefetch",
+        "type": "boolean",
+        "label": "Fetch lyrics before the panel is opened",
+        "defaultValue": false,
+        "description": "Off, lyrics are looked up when you open the panel. On, every track you play is looked up as it starts \u2014 instant when you open the panel, at the cost of telling LRCLIB what you listen to whether you read them or not."
+      },
+      {
         "key": "accent",
         "type": "enum",
         "label": "Accent color",
@@ -115,7 +154,7 @@
         "max": 100,
         "step": 5,
         "defaultValue": 55,
-        "description": "A starting point, not a fixed opacity — bright covers are still covered more heavily than dark ones from wherever this is set."
+        "description": "A starting point, not a fixed opacity \u2014 bright covers are still covered more heavily than dark ones from wherever this is set."
       }
     ]
   }
